@@ -32,6 +32,7 @@ import asyncio
 import json
 import logging
 import os
+import random
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 import sys
 import time
@@ -646,8 +647,11 @@ def save_checkpoint(
         "timestamp": checkpoint.timestamp,
     }
 
-    with open(checkpoint_path, "w", encoding="utf-8") as f:
+    # write-then-rename so a killed job (Slurm requeue, scancel) never leaves a truncated checkpoint
+    tmp_path = checkpoint_path.with_name(checkpoint_path.name + ".tmp")
+    with open(tmp_path, "w", encoding="utf-8") as f:
         json.dump(checkpoint_data, f, indent=2)
+    os.replace(tmp_path, checkpoint_path)
 
 
 def load_checkpoint(checkpoint_path: Path) -> VerificationCheckpoint | None:
@@ -775,8 +779,24 @@ async def verify_algebra(
     tptp_include: list[str] | None = None,
     first_pass_timeout_s: float | None = None,
     twee_bin: str | None = None,
+    only_unknown: bool = False,
+    order: str = "shortest",
+    limit: int | None = None,
+    sample: int | None = None,
+    sample_seed: int = 0,
+    indices_file: Path | None = None,
+    counterexamples: bool = False,
+    retry_attempted: bool = False,
+    save_interval_s: float = 30.0,
 ):
     """Main verification routine.
+
+    Targeted mode (*only_unknown*, *limit*, *sample* or *indices_file* given): only
+    currently open equations (unknown, or never tried) are attempted, once, with
+    *proof_timeout_s*; the usual two-pass scheduling is skipped, Mace4 runs only if
+    *counterexamples* is set, an equation that stays unknown keeps its old result
+    (no downgrade, nothing recorded in the checkpoint), and every attempt is appended
+    to ``attempts.tsv`` in the output dir (index, length, status, prover, time, ...).
 
     Two-pass scheduling (when *first_pass_timeout_s* is set and shorter than
     *proof_timeout_s*): pass 1 tries every open equation with the short timeout
@@ -843,6 +863,9 @@ async def verify_algebra(
             f"{congruence.inequalities_added} inequalities, {merged} order merges"
         )
 
+    if use_prover9 and tptp_include and not no_tptp and all(n.lower().startswith("twee") for n in tptp_include):
+        logger.info("Twee-only run: Prover9 disabled")
+        use_prover9 = False
     tptp_specs = [] if no_tptp else discover_tptp_provers(include=tptp_include, twee_bin=twee_bin)
     tptp_names = [p.name for p in tptp_specs]
     logger.info(f"Provers: {(['prover9'] if use_prover9 else []) + tptp_names}")
@@ -873,6 +896,81 @@ async def verify_algebra(
     total = len(equations)
     def shortest_first(indices) -> list[int]:
         return sorted(indices, key=lambda k: (len(equations[k][0]), k))
+
+    targeted = bool(only_unknown or limit or sample or indices_file)
+    attempts_path = output_dir / "attempts.tsv"
+    provers_key = ",".join(sorted(tptp_names + (["prover9"] if use_prover9 else [])))
+    all_base_only = bool(tptp_specs) and not use_prover9 and all(p.base_axioms_only for p in tptp_specs)
+
+    def log_attempt(k: int, result: EquationResult, timeout_s: float) -> None:
+        """Append one line per attempt: lets you compute hit rate by equation length."""
+        equation = equations[k][0]
+        new_file = not attempts_path.exists()
+        with open(attempts_path, "a", encoding="utf-8") as handle:
+            if new_file:
+                handle.write("index\tlength\tops\tstatus\tprover\ttime_s\ttimeout_s\tprovers\ttimestamp\n")
+            handle.write(
+                f"{k}\t{len(equation)}\t{equation.count('*') + equation.count(chr(92))}\t{result.status}\t"
+                f"{result.prover or '-'}\t{result.time_s:.2f}\t{timeout_s:g}\t{provers_key}\t"
+                f"{time.strftime('%Y-%m-%dT%H:%M:%S%z')}\n"
+            )
+
+    def select_targets() -> list[int]:
+        open_eqs = {k for k in range(total) if k not in done or by_index[k].status == "unknown"}
+        key = (lambda k: k) if order == "index" else (lambda k: (len(equations[k][0]), k))
+        chosen: set[int] = set()
+        explicit = bool(limit or sample or indices_file)
+        if limit:
+            chosen.update(sorted(open_eqs, key=key)[:limit])
+        if sample:
+            pool_ = sorted(open_eqs - chosen)  # sampled from outside the --limit block
+            chosen.update(random.Random(sample_seed).sample(pool_, min(sample, len(pool_))))
+        if indices_file:
+            wanted_idx: list[int] = []
+            for line in Path(indices_file).read_text(encoding="utf-8").splitlines():
+                line = line.split("#", 1)[0]
+                wanted_idx.extend(int(tok) for tok in line.replace(",", " ").split())
+            skipped = [k for k in wanted_idx if k not in open_eqs]
+            if skipped:
+                logger.warning(f"--indices: {len(skipped)} listed equations are not open (proved or out of range); skipped")
+            chosen.update(k for k in wanted_idx if k in open_eqs)
+        if not explicit:
+            chosen = set(open_eqs)
+        return sorted(chosen, key=key)
+
+    def stable_targets() -> list[int]:
+        """Selection frozen in targets.json, so a resumed/requeued run keeps the same
+        equations (--limit/--sample would otherwise shift as equations get proved)."""
+        spec = {
+            "order": order, "limit": limit, "sample": sample, "sample_seed": sample_seed,
+            "indices": (None if not indices_file else Path(indices_file).read_text(encoding="utf-8")),
+            "only_unknown": only_unknown,
+        }
+        targets_path = output_dir / "targets.json"
+        if targets_path.exists():
+            saved = json.loads(targets_path.read_text(encoding="utf-8"))
+            if saved.get("spec") == spec:
+                logger.info(f"Reusing frozen selection of {len(saved['indices'])} equations from {targets_path.name}")
+                open_now = {k for k in saved["indices"] if k not in done or by_index[k].status == "unknown"}
+                key = (lambda k: k) if order == "index" else (lambda k: (len(equations[k][0]), k))
+                return sorted(open_now, key=key)
+            logger.warning(f"{targets_path.name} was made with different selection options; selecting afresh and overwriting it")
+        chosen_list = select_targets()
+        targets_path.write_text(json.dumps({"spec": spec, "indices": chosen_list}), encoding="utf-8")
+        return chosen_list
+
+    def already_attempted() -> set[int]:
+        """Indices with a recorded *unknown* attempt by these provers with >= this timeout."""
+        out: set[int] = set()
+        if not attempts_path.exists():
+            return out
+        for line in attempts_path.read_text(encoding="utf-8").splitlines()[1:]:
+            cols = line.split("\t")
+            # only "unknown" attempts are final; a logged proof that is missing from the
+            # checkpoint (job killed before the next save) must be redone
+            if len(cols) >= 8 and cols[3] == "unknown" and cols[7] == provers_key and float(cols[6]) >= proof_timeout_s:
+                out.add(int(cols[0]))
+        return out
 
     counts = {"proved": 0, "refuted": 0, "unknown": 0}
     for r in by_index.values():
@@ -924,7 +1022,7 @@ async def verify_algebra(
             else:
                 logger.warning(f"  [{k+1}] {description}: UNKNOWN after {result.time_s:.0f}s: {equation}")
         now = time.time()
-        if now - last_save > 30:
+        if now - last_save > save_interval_s:
             save()
             last_save = now
             elapsed = now - start_time
@@ -948,7 +1046,9 @@ async def verify_algebra(
                         record(k, EquationResult(equation=equation, status="proved", prover="congruence"))
                         continue
                     current_axioms = axiom_base + seed_lemmas
-                    if use_lemmas:
+                    if all_base_only:
+                        current_axioms = axiom_base  # base-only provers ignore seeds and lemmas
+                    elif use_lemmas:
                         current_axioms = current_axioms + (
                             proven_lemmas[-max_lemmas:] if max_lemmas > 0 else proven_lemmas
                         )
@@ -979,12 +1079,33 @@ async def verify_algebra(
                     except Exception as exc:  # worker crash: record as unknown
                         logger.error(f"  [{k+1}] worker error: {exc}")
                         result = EquationResult(equation=equations[k][0], status="unknown")
+                    if targeted:
+                        log_attempt(k, result, timeout_s)
                     if result.status == "unknown":
                         result.pass_no = pass_no
+                        if targeted:
+                            # keep the existing entry: never replace/downgrade, just report
+                            logger.info(f"  [{k+1}] {equations[k][1]}: no proof in {result.time_s:.0f}s (unchanged)")
+                            continue
                     record(k, result)
 
     try:
-        if two_pass:
+        if targeted:
+            targets = stable_targets()
+            if not retry_attempted:
+                tried = already_attempted()
+                before = len(targets)
+                targets = [k for k in targets if k not in tried]
+                if before != len(targets):
+                    logger.info(f"Skipping {before - len(targets)} equations already attempted with {provers_key} (attempts.tsv); --retry-attempted to redo")
+            logger.info(
+                f"Targeted run: {len(targets)} open equations (order {order}), provers {provers_key}, "
+                f"timeout {proof_timeout_s}s, counterexample search {'on' if counterexamples else 'off'}"
+            )
+            run_pass(targets, proof_timeout_s, 2, counterexamples=counterexamples)
+            save()
+            logger.info("Targeted run complete.")
+        elif two_pass:
             pass1 = shortest_first(k for k in range(total) if k not in done)
             logger.info(f"Pass 1: {len(pass1)} open equations, timeout {first_pass_timeout_s}s, no counterexample search")
             run_pass(pass1, first_pass_timeout_s, 1, counterexamples=False)
@@ -1200,6 +1321,31 @@ def main():
         "cores / number of provers.",
     )
 
+    sel = parser.add_argument_group(
+        "targeted runs (Twee-only passes etc.)",
+        "With any of these the run attempts only open equations (unknown or never tried), once, "
+        "with --proof-timeout; no two-pass scheduling, no Mace4 unless --counterexamples; "
+        "an equation that stays unknown keeps its old checkpoint entry; every attempt is logged "
+        "to <output-dir>/attempts.tsv. Selections given together are unioned.",
+    )
+    sel.add_argument("--only-unknown", action="store_true",
+                     help="attempt all currently open equations (unknown or untried), shortest first")
+    sel.add_argument("--order", choices=["shortest", "index"], default="shortest",
+                     help="order of attempts and what 'first N' means (default: shortest equation text first)")
+    sel.add_argument("--limit", type=int, default=None, metavar="N",
+                     help="the first N open equations in --order")
+    sel.add_argument("--sample", type=int, default=None, metavar="N",
+                     help="N random open equations (outside the --limit block); reproducible with --sample-seed")
+    sel.add_argument("--sample-seed", type=int, default=0, help="seed for --sample (default 0)")
+    sel.add_argument("--indices", type=Path, default=None, metavar="FILE",
+                     help="file of 0-based equation indices (the checkpoint's `index`; whitespace/comma separated, # comments)")
+    sel.add_argument("--counterexamples", action="store_true",
+                     help="in a targeted run also search for counterexamples with Mace4 (off by default)")
+    sel.add_argument("--retry-attempted", action="store_true",
+                     help="redo equations already in attempts.tsv with the same provers and >= this timeout")
+    parser.add_argument("--save-interval", type=float, default=30.0,
+                        help="seconds between checkpoint saves (default 30; the checkpoint is ~110 MB, use 300 on the cluster)")
+
     parser.add_argument(
         "--twee-bin",
         type=str,
@@ -1215,6 +1361,11 @@ def main():
     )
 
     args = parser.parse_args()
+
+    # Slurm sends SIGTERM on scancel/preemption: unwind normally so the checkpoint is saved.
+    import signal
+
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
 
     # Setup logging
     logging.basicConfig(
@@ -1264,6 +1415,15 @@ def main():
             tptp_include=tptp_include,
             first_pass_timeout_s=args.first_pass_timeout,
             twee_bin=args.twee_bin,
+            only_unknown=args.only_unknown,
+            order=args.order,
+            limit=args.limit,
+            sample=args.sample,
+            sample_seed=args.sample_seed,
+            indices_file=args.indices,
+            counterexamples=args.counterexamples,
+            retry_attempted=args.retry_attempted,
+            save_interval_s=args.save_interval,
         )
     )
 

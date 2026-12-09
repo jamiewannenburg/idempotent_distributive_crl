@@ -288,12 +288,30 @@ def _vampire_argv(problem: str, timeout_s: float, proof_file: str | None = None)
     return argv
 
 
-def _twee_argv(problem: str, timeout_s: float, proof_file: str | None = None) -> list[str]:
-    # Twee is single-threaded and unlimited by default; --max-time makes it stop by
-    # itself at the same limit Vampire gets (Python still kills it as a backstop).
-    del proof_file
-    limit = max(1, int(timeout_s))
-    return ["twee", "--quiet", "--no-proof", "--max-time", str(limit), problem]
+# Named Twee heuristic variants: ``twee:NAME`` / ``twee-base:NAME`` add these flags
+# (flags from ``twee --expert-help``). Used for the long runs on leftover equations.
+TWEE_VARIANTS: dict[str, list[str]] = {
+    # Tried on #23/#26/#31 (base axioms, 120 s, 8-core box under load, so timings are noisy):
+    # flip solved all three and was never slower than the default; kbo0 and dist solved
+    # 2-3 of 3; random-mode/--max-term-size 30/--goal-heuristic/--no-flatten-goal were worse.
+    "flip": ["--flip-ordering"],
+    "kbo0": ["--kbo-weight0"],
+    "dist": ["--distributivity-heuristic"],
+}
+
+
+def _twee_argv_with(extra: Sequence[str]) -> Callable[[str, float, str | None], list[str]]:
+    def build(problem: str, timeout_s: float, proof_file: str | None = None) -> list[str]:
+        # Twee is single-threaded and unlimited by default; --max-time makes it stop by
+        # itself at the same limit Vampire gets (Python still kills it as a backstop).
+        del proof_file
+        limit = max(1, int(timeout_s))
+        return ["twee", "--quiet", "--no-proof", "--max-time", str(limit), *extra, problem]
+
+    return build
+
+
+_twee_argv = _twee_argv_with(())
 
 
 def twee_executable(twee_bin: str | None = None) -> str | None:
@@ -329,33 +347,32 @@ def discover_tptp_provers(
     Zipperposition (Twee must be requested by name). Twee is located with
     :func:`twee_executable` (*twee_bin*, ``$TWEE_BIN``, ``PATH``); the others on ``PATH``.
     """
-    wanted = None if include is None else {n.strip().lower() for n in include if n.strip()}
-    catalog: list[tuple[str, str, Callable[[str, float, str | None], list[str]], dict[str, bool]]] = [
-        (
-            "vampire",
-            "vampire",
-            _vampire_argv,
-            {
-                "posix_paths": True,
-                "wants_proof_file": True,
-            },
-        ),
-        ("twee", "twee", _twee_argv, {}),
-        # Twee on the base axioms alone: much faster on some equations (e.g. #32: 3 s
-        # vs 72 s with the 10k seeds) and slower on others, so it is a separate racer.
-        ("twee-base", "twee", _twee_argv, {"base_axioms_only": True}),
-        ("zipperposition", "zipperposition", _zipperposition_argv, {}),
-    ]
-    if wanted is not None:
-        unknown = wanted - {name for name, *_ in catalog}
-        if unknown:
-            logger.warning("unknown TPTP prover(s) requested: %s", ", ".join(sorted(unknown)))
+    wanted = None if include is None else [n.strip().lower() for n in include if n.strip()]
+    known = {"vampire", "zipperposition", "twee", "twee-base"}
+    names: list[str] = []
+    for name in (wanted if wanted is not None else sorted(_AUTO_PROVERS)):
+        base, _, variant = name.partition(":")
+        if base in ("twee", "twee-base") and variant:
+            if variant not in TWEE_VARIANTS:
+                logger.warning("unknown Twee variant %r (known: %s)", variant, ", ".join(sorted(TWEE_VARIANTS)))
+                continue
+        elif name not in known:
+            logger.warning("unknown TPTP prover requested: %s", name)
+            continue
+        if name not in names:
+            names.append(name)
     found: list[TptpProverSpec] = []
-    for name, exe, builder, flags in catalog:
-        if wanted is None and name not in _AUTO_PROVERS:
-            continue
-        if wanted is not None and name not in wanted:
-            continue
+    for name in names:
+        base, _, variant = name.partition(":")
+        if base == "vampire":
+            exe, builder, flags = "vampire", _vampire_argv, {"posix_paths": True, "wants_proof_file": True}
+        elif base == "zipperposition":
+            exe, builder, flags = "zipperposition", _zipperposition_argv, {}
+        else:  # twee, twee-base (Twee on the base axioms alone: no seeds or proved lemmas;
+            # much faster on some equations, e.g. #32: 3 s vs 72 s with the 10k seeds)
+            exe = "twee"
+            builder = _twee_argv_with(TWEE_VARIANTS[variant] if variant else ())
+            flags = {"base_axioms_only": base == "twee-base"}
         path = twee_executable(twee_bin) if exe == "twee" else shutil.which(exe)
         if path is None:
             if wanted is not None:
@@ -458,10 +475,11 @@ async def try_prove_tptp(
     """
     own_problem = problem_path is None
     if problem_path is None:
-        problem_path = write_tptp_problem(tptp_text, prefix=f"{prover.name}_")
+        problem_path = write_tptp_problem(tptp_text, prefix=f"{prover.name.replace(':', '_')}_")
     stem = problem_path.with_suffix("")
-    proof_path = Path(f"{stem}.{prover.name}.proof") if prover.wants_proof_file else None
-    out_path = Path(f"{stem}.{prover.name}.out")
+    proof_path = Path(f"{stem}.{prover.name.replace(':', '_')}.proof") if prover.wants_proof_file else None
+    safe_name = prover.name.replace(":", "_")
+    out_path = Path(f"{stem}.{safe_name}.out")
     problem_arg = _posix_path(problem_path) if prover.posix_paths else str(problem_path)
     proof_arg = _posix_path(proof_path) if proof_path is not None else None
     argv = [prover.executable, *prover.argv_builder(problem_arg, timeout_s, proof_arg)[1:]]

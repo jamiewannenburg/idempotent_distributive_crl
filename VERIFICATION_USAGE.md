@@ -252,5 +252,61 @@ python verify_free_icrp_pass1_local.py output/free_icrp.json --resume \
 - `--first-pass-timeout 0` (or a value >= `--proof-timeout`) is the single "pass 2" mode: it retries every
   pass-1 unknown with `--proof-timeout` and then searches for a Mace4 counterexample. The race works the
   same way in both passes.
+- `twee-base` is a third racer: Twee on the 11 base axioms only (no seed lemmas, no proved lemmas).
+  On some equations that is much faster (#32: 3 s base-only vs 72 s with the 10,156 seeds), on others
+  slower, so `--tptp-provers vampire,twee,twee-base` (3 CPUs per equation) covers both.
+  The checkpoint then says `"prover": "twee-base"`.
 - Set `--parallel` to about `cores / number of provers`; the verifier logs a warning if workers x provers
   exceeds the CPU count.
+
+## Twee-only and targeted runs
+
+For a pass over the remaining unknowns with Twee alone (no Vampire process is started, no Mace4,
+no Prover9 - Prover9 is switched off automatically when every `--tptp-provers` entry is a Twee):
+
+```bash
+python verify_free_icrp_pass1_local.py output/free_icrp.json --resume -o RUN_DIR \
+    --seed-lemmas input/free_icrp_axioms_seed.txt \
+    --only-unknown --tptp-provers twee-base --proof-timeout 60 --parallel 62 --save-interval 300
+```
+
+Provers: `twee` (axioms + seeds + recent proved lemmas), `twee-base` (the 11 base axioms only),
+and heuristic variants `twee:NAME` / `twee-base:NAME` with NAME in `flip` (`--flip-ordering`),
+`kbo0` (`--kbo-weight0`), `dist` (`--distributivity-heuristic`); they can be combined in a race
+(`--tptp-provers twee,twee-base:flip`, one CPU each).
+
+A run is **targeted** when any of these is given (selections are unioned):
+
+| option | meaning |
+|---|---|
+| `--only-unknown` | every open equation (unknown or never tried), shortest equation text first |
+| `--limit N` with `--order index\|shortest` | the first N open equations in that order (`index` = the table order, i.e. the "first 2000") |
+| `--sample N --sample-seed S` | N random open equations outside the `--limit` block, reproducible |
+| `--indices FILE` | 0-based equation indices (the checkpoint's `index` field; the log prints index+1), whitespace/comma separated, `#` comments |
+| `--counterexamples` | also run Mace4 on the unproved ones (off in targeted runs) |
+| `--retry-attempted` | redo equations already in `attempts.tsv` with the same provers and >= this timeout |
+
+Behaviour of a targeted run:
+- Only open equations are attempted, once, with `--proof-timeout`; no two-pass scheduling. An equation
+  that stays unknown keeps its old checkpoint entry (nothing is downgraded or overwritten); a proof is
+  recorded with `"prover": "twee-base"` (or `twee`, `twee:flip`, ...). Proved results are never touched.
+- Proofs are added to `proven_lemmas` and to the congruence closure like any other proof. `twee-base`
+  itself ignores seeds and lemmas by design, but later `twee`/Vampire runs get the new lemmas
+  (and `merge_checkpoints.py --proven-statements` regenerates a seed file).
+- The selection is frozen in `RUN_DIR/targets.json` on the first start; a restarted/requeued run reuses it
+  and skips what `attempts.tsv` already lists for the same provers and timeout.
+- `RUN_DIR/attempts.tsv` gets one line per attempt: `index length ops status prover time_s timeout_s provers timestamp`.
+  `python twee_hitrate.py RUN_DIR/attempts.tsv [--bins 80,120,160] [--by ops] [--csv out.csv]` prints
+  attempts / proved / hit rate / median time per equation-length bin.
+- The checkpoint is now written to a temporary file and renamed, so a killed job cannot leave a truncated one.
+
+Merging a side run into the main checkpoint (the main file is never modified):
+
+```bash
+python merge_checkpoints.py verification_output/verification_checkpoint.json \
+    twee_sample/verification_checkpoint.json twee_pass/verification_checkpoint.json \
+    -o merged_checkpoint.json --proven-statements proven_statements.txt
+```
+
+unknown becomes proved when a side run proved it, `unknown` never overwrites anything, a proved/refuted
+disagreement is reported as CONFLICT (exit code 3) and left alone, new lemmas are appended.
