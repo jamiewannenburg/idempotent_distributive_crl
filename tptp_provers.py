@@ -1,4 +1,4 @@
-"""TPTP conversion and ATP backends (Vampire, Zipperposition) for free-algebra search.
+"""TPTP conversion and ATP backends (Vampire, Twee, Zipperposition) for free-algebra search.
 
 LADR theories are converted with the LADR ``ladr_to_tptp`` binary (located via
 ``pyp9m4.BinaryResolver``) using ordinary ``subprocess`` pipes. ``LadrToTptp.run``
@@ -17,7 +17,9 @@ import re
 import shutil
 import subprocess
 import sys
+import signal
 import tempfile
+import threading
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -30,6 +32,8 @@ _SZS_STATUS_RE = re.compile(r"%\s*SZS\s+status\s+(\w+)", re.IGNORECASE)
 _PROVED_STATUSES = frozenset({"Theorem", "Unsatisfiable"})
 _TPTP_FORMULA_RE = re.compile(r"(?:fof|cnf|tff|thf)\s*\(", re.IGNORECASE)
 _UNSAT_LINE_RE = re.compile(r"(?m)^\s*unsat\s*$")
+# Twee (without --tstp) reports ``RESULT: Theorem (the conjecture is true).``
+_TWEE_RESULT_RE = re.compile(r"(?m)^RESULT:\s*(Theorem|Unsatisfiable)\b")
 
 
 def _find_term_left(s: str, end: int) -> tuple[int, int]:
@@ -199,10 +203,17 @@ def _output_shows_proof(text: str) -> bool:
     """
     if any(status in _PROVED_STATUSES for status in _SZS_STATUS_RE.findall(text)):
         return True
+    if _TWEE_RESULT_RE.search(text) is not None:
+        return True
     return _UNSAT_LINE_RE.search(text) is not None
 
 
-_TPTP_TMP = Path(__file__).resolve().parent / ".tptp_tmp"
+# ICRP_TPTP_TMP (set by the HPC image/job scripts) lets the code live on a read-only path.
+_TPTP_TMP = (
+    Path(os.environ["ICRP_TPTP_TMP"])
+    if os.environ.get("ICRP_TPTP_TMP")
+    else Path(__file__).resolve().parent / ".tptp_tmp"
+)
 
 
 def _expand_win_path(path: Path) -> Path:
@@ -225,7 +236,7 @@ def _expand_win_path(path: Path) -> Path:
 
 def _tptp_temp_dir() -> Path:
     """Gitignored workspace dir with a long Windows path (no ``~`` short names)."""
-    _TPTP_TMP.mkdir(exist_ok=True)
+    _TPTP_TMP.mkdir(parents=True, exist_ok=True)
     return _expand_win_path(_TPTP_TMP)
 
 
@@ -254,6 +265,8 @@ class TptpProverSpec:
     """``(problem_path, timeout_s, proof_file | None) -> argv`` including the executable."""
     posix_paths: bool = False
     wants_proof_file: bool = False
+    base_axioms_only: bool = False
+    """Give this prover only the base axioms (no seed lemmas / proved lemmas)."""
 
 
 def _vampire_argv(problem: str, timeout_s: float, proof_file: str | None = None) -> list[str]:
@@ -275,6 +288,23 @@ def _vampire_argv(problem: str, timeout_s: float, proof_file: str | None = None)
     return argv
 
 
+def _twee_argv(problem: str, timeout_s: float, proof_file: str | None = None) -> list[str]:
+    # Twee is single-threaded and unlimited by default; --max-time makes it stop by
+    # itself at the same limit Vampire gets (Python still kills it as a backstop).
+    del proof_file
+    limit = max(1, int(timeout_s))
+    return ["twee", "--quiet", "--no-proof", "--max-time", str(limit), problem]
+
+
+def twee_executable(twee_bin: str | None = None) -> str | None:
+    """Locate Twee: explicit *twee_bin*, else ``$TWEE_BIN``, else ``twee`` on ``PATH``."""
+    candidate = twee_bin or os.environ.get("TWEE_BIN") or "twee"
+    if os.sep in candidate or (os.altsep and os.altsep in candidate):
+        path = Path(candidate).expanduser()
+        return str(path) if path.is_file() and os.access(path, os.X_OK) else None
+    return shutil.which(candidate)
+
+
 def _zipperposition_argv(problem: str, timeout_s: float, proof_file: str | None = None) -> list[str]:
     # Zipperposition's --timeout uses Unix signals and crashes on Windows
     # (Sys.signal: unavailable signal). Enforce the limit in Python instead.
@@ -282,13 +312,22 @@ def _zipperposition_argv(problem: str, timeout_s: float, proof_file: str | None 
     return ["zipperposition", "-i", "tptp", "-o", "tptp", problem]
 
 
+# Provers that ``include=None`` ("auto") picks up. Twee is opt-in (``--tptp-provers
+# vampire,twee``) so that old "auto" commands do not silently start a second
+# prover process per equation (twice the CPUs) on machines where Twee is installed.
+_AUTO_PROVERS = frozenset({"vampire", "zipperposition"})
+
+
 def discover_tptp_provers(
     *,
     include: Sequence[str] | None = None,
+    twee_bin: str | None = None,
 ) -> list[TptpProverSpec]:
-    """Return Vampire/Zipperposition specs for binaries found on ``PATH``.
+    """Return Vampire/Twee/Zipperposition specs for binaries that can be found.
 
-    *include* restricts names (case-insensitive). ``None`` means all known.
+    *include* restricts names (case-insensitive). ``None`` means Vampire and
+    Zipperposition (Twee must be requested by name). Twee is located with
+    :func:`twee_executable` (*twee_bin*, ``$TWEE_BIN``, ``PATH``); the others on ``PATH``.
     """
     wanted = None if include is None else {n.strip().lower() for n in include if n.strip()}
     catalog: list[tuple[str, str, Callable[[str, float, str | None], list[str]], dict[str, bool]]] = [
@@ -301,16 +340,26 @@ def discover_tptp_provers(
                 "wants_proof_file": True,
             },
         ),
+        ("twee", "twee", _twee_argv, {}),
+        # Twee on the base axioms alone: much faster on some equations (e.g. #32: 3 s
+        # vs 72 s with the 10k seeds) and slower on others, so it is a separate racer.
+        ("twee-base", "twee", _twee_argv, {"base_axioms_only": True}),
         ("zipperposition", "zipperposition", _zipperposition_argv, {}),
     ]
+    if wanted is not None:
+        unknown = wanted - {name for name, *_ in catalog}
+        if unknown:
+            logger.warning("unknown TPTP prover(s) requested: %s", ", ".join(sorted(unknown)))
     found: list[TptpProverSpec] = []
     for name, exe, builder, flags in catalog:
+        if wanted is None and name not in _AUTO_PROVERS:
+            continue
         if wanted is not None and name not in wanted:
             continue
-        path = shutil.which(exe)
+        path = twee_executable(twee_bin) if exe == "twee" else shutil.which(exe)
         if path is None:
             if wanted is not None:
-                logger.warning("requested TPTP prover %s not found on PATH", name)
+                logger.warning("requested TPTP prover %s not found (PATH / TWEE_BIN / --twee-bin)", name)
             continue
         found.append(
             TptpProverSpec(
@@ -323,7 +372,34 @@ def discover_tptp_provers(
     return found
 
 
+def _linux_descendants(pid: int) -> list[int]:
+    """PIDs of all descendants of *pid* (Linux ``/proc``; empty elsewhere)."""
+    children: dict[int, list[int]] = {}
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return []
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        try:
+            with open(f"/proc/{entry}/stat", "rb") as handle:
+                stat = handle.read()
+            ppid = int(stat[stat.rindex(b")") + 2 :].split()[1])
+        except (OSError, ValueError, IndexError):
+            continue
+        children.setdefault(ppid, []).append(int(entry))
+    found: list[int] = []
+    stack = [pid]
+    while stack:
+        for child in children.get(stack.pop(), []):
+            found.append(child)
+            stack.append(child)
+    return found
+
+
 def _kill_process_tree(proc: subprocess.Popen[bytes]) -> None:
+    """Kill *proc* and everything it forked (e.g. Vampire's casc strategy children)."""
     if proc.poll() is not None:
         return
     if sys.platform == "win32":
@@ -333,14 +409,38 @@ def _kill_process_tree(proc: subprocess.Popen[bytes]) -> None:
             check=False,
         )
     else:
+        # Freeze the leader so it cannot fork while we collect its descendants, then
+        # kill the whole tree. The prover stays in our process group/session, so
+        # Ctrl-C, SIGHUP from screen and Slurm signals still reach it as before.
         try:
-            proc.kill()
-        except ProcessLookupError:
-            return
+            os.kill(proc.pid, signal.SIGSTOP)
+        except (ProcessLookupError, PermissionError):
+            pass
+        for pid in [*_linux_descendants(proc.pid), proc.pid]:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
     try:
         proc.wait(timeout=5)
     except subprocess.TimeoutExpired:
         logger.debug("process %s did not exit after kill", proc.pid)
+
+
+def write_tptp_problem(tptp_text: str, prefix: str = "problem_") -> Path:
+    """Write *tptp_text* to a fresh ``.p`` file in the TPTP scratch dir; caller deletes it."""
+    with tempfile.NamedTemporaryFile(
+        mode="w",
+        encoding="utf-8",
+        suffix=".p",
+        prefix=prefix,
+        dir=_tptp_temp_dir(),
+        delete=False,
+    ) as handle:
+        handle.write(tptp_text)
+        if not tptp_text.endswith("\n"):
+            handle.write("\n")
+        return Path(handle.name)
 
 
 async def try_prove_tptp(
@@ -348,28 +448,27 @@ async def try_prove_tptp(
     tptp_text: str,
     *,
     timeout_s: float,
+    problem_path: Path | None = None,
 ) -> bool:
-    """Run *prover* on *tptp_text*; return True iff the output indicates a proof."""
-    temp_dir = _tptp_temp_dir()
-    with tempfile.NamedTemporaryFile(
-        mode="w",
-        encoding="utf-8",
-        suffix=".p",
-        prefix=f"{prover.name}_",
-        dir=temp_dir,
-        delete=False,
-    ) as handle:
-        handle.write(tptp_text)
-        if not tptp_text.endswith("\n"):
-            handle.write("\n")
-        problem_path = Path(handle.name)
-    proof_path = problem_path.with_suffix(".proof") if prover.wants_proof_file else None
-    out_path = problem_path.with_suffix(".out")
+    """Run *prover* on *tptp_text*; return True iff the output indicates a proof.
+
+    If *problem_path* is given, that already-written problem file is used (and left
+    in place for the caller to delete), so several provers can race on one file.
+    Cancelling the awaiting task kills the prover and all its child processes.
+    """
+    own_problem = problem_path is None
+    if problem_path is None:
+        problem_path = write_tptp_problem(tptp_text, prefix=f"{prover.name}_")
+    stem = problem_path.with_suffix("")
+    proof_path = Path(f"{stem}.{prover.name}.proof") if prover.wants_proof_file else None
+    out_path = Path(f"{stem}.{prover.name}.out")
     problem_arg = _posix_path(problem_path) if prover.posix_paths else str(problem_path)
     proof_arg = _posix_path(proof_path) if proof_path is not None else None
     argv = [prover.executable, *prover.argv_builder(problem_arg, timeout_s, proof_arg)[1:]]
 
     proc: subprocess.Popen[bytes] | None = None
+    lock = threading.Lock()
+    stopped = False  # set once the race is over; run() must not start a process after that
     try:
         env = _cygwin_env() if prover.posix_paths else None
 
@@ -378,13 +477,16 @@ async def try_prove_tptp(
             # Create the process on this worker thread so Windows uses ordinary
             # pipes, not the asyncio Proactor overlapped handles that stall
             # Cygwin Vampire's casc fork.
-            proc = subprocess.Popen(
-                argv,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                env=env,
-            )
+            with lock:
+                if stopped:
+                    return b""
+                proc = subprocess.Popen(
+                    argv,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    env=env,
+                )
             stdout, stderr = proc.communicate(timeout=timeout_s)
             return (stdout or b"") + (stderr or b"")
 
@@ -411,9 +513,14 @@ async def try_prove_tptp(
         logger.exception("%s failed", prover.name)
         return False
     finally:
-        if proc is not None:
-            await asyncio.to_thread(_kill_process_tree, proc)
-        for path in (problem_path, out_path, proof_path):
+        with lock:
+            stopped = True
+            victim = proc
+        if victim is not None:
+            # Kill synchronously: awaiting here could be interrupted by a second
+            # cancellation and leave the prover running.
+            _kill_process_tree(victim)
+        for path in ((problem_path if own_problem else None), out_path, proof_path):
             if path is None:
                 continue
             try:

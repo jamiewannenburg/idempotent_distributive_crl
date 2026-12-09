@@ -225,3 +225,32 @@ python verify_free_icrp.py test/small.json --proof-timeout 10
 - **PR**: https://github.com/jamiewannenburg/idempotent_distributive_crl/pull/1
 - **Status**: ✅ Updated and pushed
 - **Tests**: ✅ Passing (standalone suite)
+
+## Racing Vampire and Twee (`verify_free_icrp_pass1_local.py`)
+
+`verify_free_icrp_pass1_local.py` (the two-pass runner used for the 176,419-equation run) can race
+several TPTP provers on each equation:
+
+```bash
+python verify_free_icrp_pass1_local.py output/free_icrp.json --resume \
+    --seed-lemmas input/free_icrp_axioms_seed.txt --no-prover9 \
+    --tptp-provers vampire,twee --proof-timeout 600 --first-pass-timeout 0 \
+    --parallel 31            # on 64 cores: a race uses 2 CPUs per equation
+```
+
+- The problem file is written once (to `$ICRP_TPTP_TMP` if set, else `.tptp_tmp/`); Vampire (`--mode casc`)
+  and Twee (`--quiet --no-proof --max-time T`) run on it concurrently with the same timeout.
+  The first prover to report a proof wins and the other is killed together with its child processes.
+  A timeout means neither proved it.
+- The winner is stored per equation in the checkpoint/summary (`"prover": "twee"` / `"vampire"`, logged as
+  `PROVED by twee`). Twee proofs are used as lemmas exactly like Vampire proofs. The checkpoint format is
+  unchanged, so old checkpoints resume as before.
+- Twee is found via `--twee-bin`, else `$TWEE_BIN`, else `twee` on `PATH`. Asking for `twee` when it is
+  missing stops with an error rather than running Vampire alone.
+- Default behaviour is unchanged: `--tptp-provers vampire` runs only Vampire, and `auto` (the default) means
+  Vampire + Zipperposition if installed; Twee is only used when named.
+- `--first-pass-timeout 0` (or a value >= `--proof-timeout`) is the single "pass 2" mode: it retries every
+  pass-1 unknown with `--proof-timeout` and then searches for a Mace4 counterexample. The race works the
+  same way in both passes.
+- Set `--parallel` to about `cores / number of provers`; the verifier logs a warning if workers x provers
+  exceeds the CPU count.
